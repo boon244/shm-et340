@@ -25,17 +25,16 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
-
+	"math"
+    "crypto/sha256"
+    "encoding/hex"
+    "time"
 	"github.com/dmichael/go-multicast/multicast"
 	"github.com/godbus/dbus/introspect"
 	"github.com/godbus/dbus/v5"
 	log "github.com/sirupsen/logrus"
 )
 
-const (
-	address = "239.12.255.254:9522"
-)
 
 var isEnergyMeter bool // true if it is a 1.0 energy meter, false if it is a 2.0 SHM
 
@@ -54,7 +53,9 @@ type App struct {
 	values     map[int]map[objectpath]dbus.Variant
 	mu         sync.RWMutex
 	shutdownCh chan struct{}
-	lastEmit   time.Time
+	// Dedup
+    dedupMu    sync.Mutex
+    dedupLast  map[string]time.Time // hash -> lastSeen
 }
 
 // NewApp creates a new application instance
@@ -69,6 +70,8 @@ func NewApp(config Config) (*App, error) {
 		dbusConn:   conn,
 		values:     make(map[int]map[objectpath]dbus.Variant),
 		shutdownCh: make(chan struct{}),
+
+		dedupLast:  make(map[string]time.Time),
 	}
 
 	// Initialize the values maps
@@ -89,8 +92,8 @@ type singlePhase struct {
 const intro = `
 <node>
    <interface name="com.victronenergy.BusItem">
-    <signal name="PropertiesChanged">
-      <arg type="a{sv}" name="properties" />
+    <signal name="ItemsChanged">
+      <arg type="a{sa{sv}}" name="items" />
     </signal>
     <method name="SetValue">
       <arg direction="in"  type="v" name="value" />
@@ -108,6 +111,48 @@ const intro = `
 	</interface>` + introspect.IntrospectDataString + `</node> `
 
 type objectpath string
+
+func normalizeToFloat64(v dbus.Variant) (float64, bool) {
+	switch t := v.Value().(type) {
+	case float64:
+		return t, true
+	case float32:
+		return float64(t), true
+	case int:
+		return float64(t), true
+	case int32:
+		return float64(t), true
+	case int64:
+		return float64(t), true
+	case uint:
+		return float64(t), true
+	case uint32:
+		return float64(t), true
+	case uint64:
+		return float64(t), true
+	default:
+		return 0, false
+	}
+}
+
+// Defines from when a change is considered "significant" – depending on the unit.
+func deadbandForUnit(unit string, precision int) float64 {
+	// Baseline matched to the output precision, e.g. precision=2 -> 0.005
+	base := 0.5 * math.Pow10(-precision)
+
+	switch unit {
+	case "W":
+		return math.Max(base, 1.0)       // 1 W
+	case "A":
+		return math.Max(base, 0.02)      // 0.02 A
+	case "V":
+		return math.Max(base, 0.05)      // 0.05 V
+	case "kWh":
+		return math.Max(base, 0.00001)   // 0.00001 kWh = 0.01 Wh
+	default:
+		return base
+	}
+}
 
 func (f objectpath) GetValue() (dbus.Variant, *dbus.Error) {
 	log.Debug("GetValue() called for ", f)
@@ -174,21 +219,55 @@ func init() {
 	}
 }
 
-func (a *App) HandleMessage(src *net.UDPAddr, n int, b []byte) {
-    // Rate‑Limit: max. 1 update/second
-    a.mu.Lock()
-    if time.Since(a.lastEmit) < time.Second {
-        a.mu.Unlock()
-        return
+func (a *App) isDuplicatePacket(b []byte, window time.Duration) (bool, string) {
+    sum := sha256.Sum256(b)
+    h := hex.EncodeToString(sum[:16]) // 16 bytes are enough as a short ID
+
+    now := time.Now()
+
+    a.dedupMu.Lock()
+    defer a.dedupMu.Unlock()
+
+    // Optional: small garbage collection so the map doesn't grow forever
+    if len(a.dedupLast) > 4096 {
+        cutoff := now.Add(-10 * time.Second)
+        for k, t := range a.dedupLast {
+            if t.Before(cutoff) {
+                delete(a.dedupLast, k)
+            }
+        }
     }
-    a.lastEmit = time.Now()
-    a.mu.Unlock()
+
+    if last, ok := a.dedupLast[h]; ok {
+        if now.Sub(last) <= window {
+            // DUP
+            a.dedupLast[h] = now
+            return true, h
+        }
+    }
+
+    a.dedupLast[h] = now
+    return false, h
+}
+
+
+func (a *App) HandleMessage(src *net.UDPAddr, n int, b []byte) {
+    // Only compute the hash (without dedup logic) so you can see it in "Received datagram..."
+	sum := sha256.Sum256(b[:n])                 // oder b[28:n] wenn du Header rauslassen willst
+	h := hex.EncodeToString(sum[:16])           // short hash (16 bytes)
+	log.Debugf("Received datagram from meter hash=%s src=%s:%d len=%d", h, src.IP, src.Port, n)
 
 	if n < 500 {
 		log.Debug("Received packet is probably too small. Size: ", n)
 		log.Debug("Serial: ", binary.BigEndian.Uint32(b[20:24]))
 		return
 	}
+	
+	// Dedup: 500ms window
+    if dup, h := a.isDuplicatePacket(b[:n], 500*time.Millisecond); dup {
+        log.Debugf("Dropping duplicate packet from %s len=%d hash=%s", src.IP, n, h)
+        return
+    }
 
 	// 0-28: SMA/SUSyID/SN/Uptime
 	if a.config.SMASusyID > 0 && uint32(a.config.SMASusyID) != binary.BigEndian.Uint32(b[20:24]) {
@@ -214,17 +293,30 @@ func (a *App) HandleMessage(src *net.UDPAddr, n int, b []byte) {
 		formatString := fmt.Sprintf("%%.%df%%s", precision)
 		textValue := fmt.Sprintf(formatString, value, unit)
 
-		currentValue, valueExists := a.values[0][objectpath(path)]
-
 		// Only update and add to batch if the value has actually changed
-		if !valueExists || currentValue.Value() != value {
-			a.values[0][objectpath(path)] = dbus.MakeVariant(value)
-			a.values[1][objectpath(path)] = dbus.MakeVariant(textValue)
+		op := objectpath(path)
+		currentValue, valueExists := a.values[0][op]
 
-			// Add the changed properties to our batch map.
+		shouldWrite := true
+		if valueExists {
+			if old, ok := normalizeToFloat64(currentValue); ok {
+				db := deadbandForUnit(unit, precision)
+				if math.Abs(old-value) < db {
+					shouldWrite = false
+				}
+			}
+		}
+
+		if shouldWrite {
+			v := dbus.MakeVariant(value)      // immer float64 schreiben
+			t := dbus.MakeVariant(textValue)
+
+			a.values[0][op] = v
+			a.values[1][op] = t
+
 			changedItems[path] = map[string]dbus.Variant{
-				"Value": dbus.MakeVariant(value),
-				"Text":  dbus.MakeVariant(textValue),
+				"Value": v,
+				"Text":  t,
 			}
 		}
 	}
@@ -283,8 +375,14 @@ func (a *App) HandleMessage(src *net.UDPAddr, n int, b []byte) {
 
 	// finally, post the updates
 	a.emitItemsChanged(changedItems)
-
-	log.Info(fmt.Sprintf("Meter update received and published to D-Bus: %.1f W", powertot))
+	log.Debugf("Received datagram from %s:%d len=%d", src.IP, src.Port, n)
+	if len(changedItems) > 0 {
+		log.Infof("Meter update received and published to D-Bus: %.1f W (%d items)", powertot, len(changedItems))
+		
+	} else {
+		log.Infof("Meter update received (no significant changes): %.1f W", powertot)
+	}
+	
 }
 
 // Run starts the application
